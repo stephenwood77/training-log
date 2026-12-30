@@ -186,6 +186,11 @@
     font-family:var(--mono);font-size:10px;color:var(--ink-faint);
     text-align:center;margin:-12px 0 18px;letter-spacing:.05em;
   }
+  .draftmark.warn{
+    color:var(--signal);background:var(--signal-soft);font-size:12px;
+    padding:8px;border:1.5px solid var(--signal);
+  }
+  .draftmark.saved{color:var(--ok);font-size:11px}
 
   /* ---------- history ---------- */
   .hsession{background:var(--card);border:1.5px solid var(--ink);margin-bottom:10px;padding:11px 12px}
@@ -336,6 +341,7 @@ let activeDay = defaultDay();
 let draft = {};         // exId -> [{w,r}]
 let draftNote = '';
 let restored = false;
+let drafts = {};      // day key -> {draft, note, ts}
 let pendingBackup = false;
 
 function defaultDay(){
@@ -418,53 +424,89 @@ function load(){
     }
   }catch(e){ /* first run */ }
 
-  // pick up an unfinished session from earlier today
+  // pick up any unfinished session, however long it has been sitting
   try{
     const raw = lsGet(K_DRAFT);
     if(raw){
-      const d = JSON.parse(raw);
-      const sameDay = new Date(d.ts).toDateString() === new Date().toDateString();
-      if(sameDay && d.day && PLAN[d.day]){
-        activeDay = d.day;
-        draft     = d.draft || {};
-        draftNote = d.note || '';
-        restored  = true;
-      }else{
-        lsDel(K_DRAFT);
+      const parsed = JSON.parse(raw);
+      // old format was a single draft; new format is one per day
+      drafts = parsed && parsed.byDay ? parsed.byDay
+             : (parsed && parsed.day ? {[parsed.day]:{draft:parsed.draft||{}, note:parsed.note||'', ts:parsed.ts||Date.now()}} : {});
+      // open on whichever day was last touched
+      let newest = null;
+      Object.keys(drafts).forEach(k=>{
+        if(!PLAN[k] || !draftHasContent(drafts[k].draft)) { delete drafts[k]; return; }
+        if(!newest || drafts[k].ts > drafts[newest].ts) newest = k;
+      });
+      if(newest){
+        activeDay = newest;
+        draft     = drafts[newest].draft;
+        draftNote = drafts[newest].note || '';
+        restored  = drafts[newest].ts;
       }
     }
   }catch(e){ /* nothing waiting */ }
 
   render();
-  if(restored) toast('Unfinished session restored');
+  if(restored){
+    const d = new Date(restored);
+    const when = d.toDateString() === new Date().toDateString()
+      ? 'from earlier today'
+      : 'from ' + d.toLocaleDateString('en-GB',{weekday:'short',day:'numeric',month:'short'});
+    toast(`Unfinished ${PLAN[activeDay].label} restored ${when}`);
+  }
 }
 
 function persist(){
   return lsSet(K_ALL, JSON.stringify({sessions,weights}));
 }
 
+/* ---- drafts: one per day, kept until that day is saved ---- */
+function draftHasContent(d){
+  if(!d) return false;
+  return Object.values(d).some(sets =>
+    Array.isArray(sets) && sets.some(x => x && x.r != null && x.r > 0));
+}
+function writeDrafts(){
+  return lsSet(K_DRAFT, JSON.stringify({byDay:drafts}));
+}
+function stashCurrentDraft(){
+  if(draftHasContent(draft)){
+    drafts[activeDay] = {draft, note:draftNote, ts:Date.now()};
+  }else{
+    delete drafts[activeDay];
+  }
+  return writeDrafts();
+}
 /* keeps whatever is typed, without waiting for the Save button */
-let lastDraftJSON = '';
 function saveDraft(){
   clearTimeout(saveDraft._h);
   saveDraft._h = setTimeout(()=>{
-    const payload = JSON.stringify({day:activeDay, draft, note:draftNote, ts:Date.now()});
-    const cmp = payload.replace(/"ts":\d+/,'');
-    if(cmp === lastDraftJSON) return;
     const mark = document.getElementById('draftmark');
-    if(lsSet(K_DRAFT, payload)){
-      lastDraftJSON = cmp;
-      if(mark) mark.textContent = 'Draft kept · ' +
-        new Date().toLocaleTimeString('en-GB',{hour:'2-digit',minute:'2-digit'});
+    if(stashCurrentDraft()){
+      if(mark) mark.textContent = draftHasContent(draft)
+        ? 'Kept · ' + new Date().toLocaleTimeString('en-GB',{hour:'2-digit',minute:'2-digit'}) +
+          ' — still needs Save at the end'
+        : 'Nothing typed yet';
     }else if(mark){
-      mark.textContent = 'Draft not saving — copy your numbers out via Body → Data';
+      mark.textContent = 'Not saving — copy your numbers out via Body → Data';
     }
   }, 1200);
 }
 function clearDraft(){
   clearTimeout(saveDraft._h);
-  lastDraftJSON = '';
-  lsDel(K_DRAFT);
+  delete drafts[activeDay];
+  writeDrafts();
+}
+/* called when moving to another day — never throws typing away */
+function switchDay(key){
+  stashCurrentDraft();
+  activeDay = key;
+  const d = drafts[key];
+  draft     = d ? d.draft : {};
+  draftNote = d ? d.note  : '';
+  render();
+  if(d) toast(`${PLAN[key].label} — unfinished session brought back`);
 }
 
 /* ============================ HELPERS ============================ */
@@ -588,9 +630,7 @@ function renderLog(){
 
   el.innerHTML = h;
 
-  el.querySelectorAll('[data-day]').forEach(b=>b.onclick=()=>{
-    activeDay=b.dataset.day; draft={}; draftNote=''; clearDraft(); render();
-  });
+  el.querySelectorAll('[data-day]').forEach(b=>b.onclick=()=>switchDay(b.dataset.day));
   el.querySelectorAll('.sets input').forEach(inp=>{
     inp.oninput = e=>{
       const {ex,i,f} = e.target.dataset;
@@ -621,7 +661,15 @@ async function saveSession(){
     const rows = (draft[ex.id]||[]).filter(s=>s.w!=null && s.r!=null && s.r>0);
     if(rows.length){ entries[ex.id]=rows; count+=rows.length; }
   });
-  if(!count){ toast('Add at least one complete set first'); return; }
+  if(!count){
+    toast('Nothing saved — no reps entered');
+    const mark = document.getElementById('draftmark');
+    if(mark){
+      mark.textContent = 'NOTHING SAVED — the rep boxes are empty';
+      mark.classList.add('warn');
+    }
+    return;
+  }
 
   sessions.push({
     id: Date.now(),
@@ -635,6 +683,11 @@ async function saveSession(){
   draft={}; draftNote=''; render();
   if(ok){
     toast(`${PLAN[activeDay].label} saved — ${count} sets`);
+    const mark = document.getElementById('draftmark');
+    if(mark){
+      mark.textContent = `Saved ${new Date().toLocaleDateString('en-GB',{day:'numeric',month:'short'})} · ${count} sets`;
+      mark.classList.add('saved');
+    }
   }else{
     toast('Logged, but not stored — open Body → Data and copy the backup');
     pendingBackup = true;
